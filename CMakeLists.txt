@@ -1,88 +1,83 @@
-cmake_minimum_required(VERSION 2.8.3)
+cmake_minimum_required(VERSION 3.20)
 project(yolo_classification)
 
-find_package(catkin REQUIRED COMPONENTS
-  roscpp
-  sensor_msgs
-  dynamic_reconfigure
-  cv_bridge
-  darknet_ros
-  message_generation
-  message_filters
-)
-find_package(OpenCV REQUIRED)
-find_package(TBB REQUIRED) # Added TBB dependency
-
-if("$ENV{ROS_DISTRO}" STRGREATER "melodic")
-  set(CMAKE_CXX_STANDARD 17)
-else()
-  set(CMAKE_CXX_STANDARD 11)
+# set default build type
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
 endif()
 
-generate_dynamic_reconfigure_options(
-  cfg/Darknet.cfg
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra)
+endif()
+
+find_package(ament_cmake REQUIRED)
+find_package(cv_bridge REQUIRED)
+find_package(darknet_ros REQUIRED)
+find_package(ece6460_param_utils REQUIRED)
+find_package(message_filters REQUIRED)
+find_package(OpenCV REQUIRED)
+find_package(rclcpp REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
+find_package(sensor_msgs REQUIRED)
+find_package(std_msgs REQUIRED)
+find_package(TBB REQUIRED)
+
+rosidl_generate_interfaces(${PROJECT_NAME}
+  msg/YoloObject.msg
+  msg/YoloObjectArray.msg
+  DEPENDENCIES std_msgs
 )
+rosidl_get_typesupport_target(MSG_TARGET ${PROJECT_NAME} rosidl_typesupport_cpp)
 
-add_message_files(
-  DIRECTORY
-    msg
-  FILES
-    YoloObject.msg
-    YoloObjectArray.msg
-)
-
-generate_messages(
-  DEPENDENCIES
-    std_msgs
-)
-
-catkin_package(
-  DEPENDS OpenCV
-)
-
-include_directories(
-  ${catkin_INCLUDE_DIRS}
-  ${OpenCV_INCLUDE_DIRS}
-)
-
-# Add TBB include directories
-include_directories(${TBB_INCLUDE_DIRS})
-
-# Yolo Classification Node
-add_executable(${PROJECT_NAME}
+# The messages already have a target with the name of the package, so this one needs another name
+add_executable(yolo_classification_node
   src/yolo_classification.cpp
   src/YoloClassification.cpp
 )
-add_dependencies(${PROJECT_NAME}
-  ${catkin_EXPORTED_TARGETS}
-  ${PROJECT_NAME}_gencfg
-  ${PROJECT_NAME}_gencpp
-)
-target_link_libraries(${PROJECT_NAME}
-  ${catkin_LIBRARIES}
+set_target_properties(yolo_classification_node PROPERTIES OUTPUT_NAME yolo_classification)
+target_compile_features(yolo_classification_node PRIVATE cxx_std_17)
+target_link_libraries(yolo_classification_node PRIVATE
+  ${MSG_TARGET}
+  rclcpp::rclcpp
+  ${sensor_msgs_TARGETS}
+  cv_bridge::cv_bridge
+  darknet_ros::darknet
+  ece6460_param_utils::ece6460_param_utils
   ${OpenCV_LIBS}
-  TBB::tbb # Link TBB library
+  TBB::tbb
 )
 
-# Synced Yolo Data Node
 add_executable(synced_yolo_data
   src/synced_yolo_data.cpp
   src/SyncedYoloData.cpp
 )
-add_dependencies(synced_yolo_data
-  ${catkin_EXPORTED_TARGETS}
-  ${PROJECT_NAME}_gencpp
-)
-target_link_libraries(synced_yolo_data
-  ${catkin_LIBRARIES}
+target_compile_features(synced_yolo_data PRIVATE cxx_std_17)
+target_link_libraries(synced_yolo_data PRIVATE
+  ${MSG_TARGET}
+  rclcpp::rclcpp
+  ${sensor_msgs_TARGETS}
+  cv_bridge::cv_bridge
+  message_filters::message_filters
   ${OpenCV_LIBS}
-  TBB::tbb # Link TBB library
+  TBB::tbb
 )
 
-# Install targets
-install(
-  TARGETS
-    ${PROJECT_NAME}
-  RUNTIME DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
-  LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION}
+install(TARGETS
+  yolo_classification_node
+  synced_yolo_data
+  DESTINATION lib/${PROJECT_NAME}
 )
+
+install(PROGRAMS
+  utils/plot_runtime_vs_threads.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+install(DIRECTORY
+  launch
+  DESTINATION share/${PROJECT_NAME}
+)
+
+ament_export_dependencies(rosidl_default_runtime)
+
+ament_package()

@@ -1,13 +1,14 @@
-#include <ros/ros.h>
+#include <rclcpp/rclcpp.hpp>
 #include "YoloClassification.hpp"
 
 int main(int argc, char** argv)
 {
-  ros::init(argc, argv, "yolo_classification");
-  ros::NodeHandle n;
-  ros::NodeHandle pn("~");
-  
-  yolo_classification::YoloClassification node(n, pn);
-  
-  ros::spin();
+  rclcpp::init(argc, argv);
+
+  auto node = std::make_shared<yolo_classification::YoloClassification>("yolo_classification");
+
+  rclcpp::spin(node);
+  rclcpp::shutdown();
+
+  return 0;
 }

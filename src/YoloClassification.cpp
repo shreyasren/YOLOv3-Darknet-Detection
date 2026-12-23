@@ -1,36 +1,55 @@
 #include "YoloClassification.hpp"
 #include <tbb/parallel_for.h>
 #include <tbb/blocked_range.h>
-#include <chrono>
-#include <iostream>
+#include <tbb/task_arena.h>
 #include <atomic>
-#include <thread>
-#include <fstream>
-#include <mutex>
-
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <optional>
+#include <stdexcept>
 
 using namespace cv;
+using yolo_classification::msg::YoloObject;
+using yolo_classification::msg::YoloObjectArray;
 
 namespace yolo_classification
 {
 
   const char *COCO_CLASSES_[] = {"person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light","fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow","elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee","skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard","tennis racket","bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple","sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair","couch","potted plant","bed","dining table","toilet","tv","laptop","mouse","remote","keyboard","cell phone","microwave","oven","toaster","sink","refrigerator","book","clock","vase","scissors","teddy bear","hair drier","toothbrush"};
 
-  YoloClassification::YoloClassification(ros::NodeHandle n, ros::NodeHandle pn)
+  YoloClassification::YoloClassification(const std::string& node_name) : rclcpp::Node(node_name)
   {
-    pn.param("darknet_cfg_file", darknet_cfg_file_, std::string(""));
-    pn.param("darknet_weights_file", darknet_weights_file_, std::string(""));
+    darknet_cfg_file_ = declare_parameter("darknet_cfg_file", "");
+    darknet_weights_file_ = declare_parameter("darknet_weights_file", "");
 
-    srv_.setCallback(boost::bind(&YoloClassification::reconfig, this, _1, _2));
+    // Set to false to measure the runtime of the serial implementation
+    parallel_ = declare_parameter("parallel", true);
+    runtime_log_.open(declare_parameter("runtime_log_file", ""));
+
+    cfg_.declare(srv_);
+
+    // Darknet itself would just exit without the name of the file
+    for (const std::string& file_name : {darknet_cfg_file_, darknet_weights_file_}) {
+      if (!std::filesystem::exists(file_name)) {
+        throw std::runtime_error("Darknet file '" + file_name + "' does not exist");
+      }
+    }
     net_ = load_network(const_cast<char*>(darknet_cfg_file_.c_str()), const_cast<char*>(darknet_weights_file_.c_str()), 0);
-
-    sub_image_ = n.subscribe("image_rect", 1, &YoloClassification::recvImage, this);
-    pub_detections_ = n.advertise<YoloObjectArray>("yolo_objects", 1);
+    set_batch_network(net_, 1);
 
     skip_ = 0;
+
+    pub_detections_ = create_publisher<YoloObjectArray>("yolo_objects", 1);
+    sub_image_ = create_subscription<sensor_msgs::msg::Image>("image_rect", rclcpp::SensorDataQoS().keep_last(1), std::bind(&YoloClassification::recvImage, this, std::placeholders::_1));
   }
 
-  void YoloClassification::recvImage(const sensor_msgs::ImageConstPtr& msg)
+  YoloClassification::~YoloClassification()
+  {
+    free_network(net_);
+  }
+
+  void YoloClassification::recvImage(const sensor_msgs::msg::Image::ConstSharedPtr& msg)
   {
     // Skip frames to save computational bandwidth
     if (skip_ >= cfg_.skip) {
@@ -49,100 +68,10 @@ namespace yolo_classification
     runDarknet(raw_img, darknet_bboxes.objects);
 
     // Publish detections for other nodes to use
-    pub_detections_.publish(darknet_bboxes);
+    pub_detections_->publish(darknet_bboxes);
   }
 
-  // std::ofstream non_tbb_data_file("/home/shreyas/ros/src/YOLOv3-Darknet-Detection/data/runDarknet_runtime_vs_threads.csv");
-  // std::mutex non_tbb_data_mutex;
-  // bool non_tbb_header_written = false;
-
-  // void YoloClassification::runDarknet(const Mat& raw_img, std::vector<YoloObject>& darknet_bboxes)
-  // {
-  //     auto start = std::chrono::high_resolution_clock::now();
-
-  //     ROS_INFO_STREAM("Thread ID: " << std::this_thread::get_id());
-
-  //     image temp_img = mat_to_image(raw_img);
-  //     image im = resize_image(temp_img, net_->w, net_->h);
-  //     free_image(temp_img);
-
-  //     double image_scale_x = (double)raw_img.cols / (double)im.h;
-  //     double image_scale_y = (double)raw_img.rows / (double)im.w;
-  //     set_batch_network(net_, 1);
-  //     network_predict(net_, im.data);
-  //     int nboxes;
-  //     detection* dets = get_network_boxes(net_, im.w, im.h, cfg_.thres, cfg_.hier, NULL, 0, &nboxes);
-  //     free_image(im);
-
-  //     for (int i = 0; i < nboxes; i++) {
-  //         int best_classification = -1;
-  //         double highest_prob = -INFINITY;
-  //         for (int j = 0; j < dets[i].classes; j++) {
-  //             double prob = dets[i].prob[j];
-  //             if ((prob > cfg_.min_prob) && (prob > highest_prob)) {
-  //                 highest_prob = prob;
-  //                 best_classification = j;
-  //             }
-  //         }
-
-  //         if (best_classification < 0) {
-  //             continue;
-  //         }
-
-  //         box b = dets[i].bbox;
-  //         int left = (int)(image_scale_x * (b.x - 0.5 * b.w));
-  //         int right = (int)(image_scale_x * (b.x + 0.5 * b.w));
-  //         int top = (int)(image_scale_y * (b.y - 0.5 * b.h));
-  //         int bot = (int)(image_scale_y * (b.y + 0.5 * b.h));
-
-  //         YoloObject candidate_bbox;
-  //         candidate_bbox.label = std::string(COCO_CLASSES_[best_classification]);
-  //         candidate_bbox.confidence = highest_prob;
-  //         candidate_bbox.x = left;
-  //         candidate_bbox.y = top;
-  //         candidate_bbox.w = right - left;
-  //         candidate_bbox.h = bot - top;
-
-  //         bool found_duplicate = false;
-  //         for (auto& bbox : darknet_bboxes) {
-  //             int dx = std::abs(bbox.x - left);
-  //             int dy = std::abs(bbox.y - top);
-  //             if ((dx < cfg_.duplicate_thres) && (dy < cfg_.duplicate_thres)) {
-  //                 found_duplicate = true;
-  //                 break;
-  //             }
-  //         }
-
-  //         if (!found_duplicate) {
-  //             darknet_bboxes.push_back(candidate_bbox);
-  //         }
-  //     }
-  //     free_detections(dets, nboxes);
-
-  //     auto end = std::chrono::high_resolution_clock::now();
-  //     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-  //     ROS_INFO_STREAM("Standard Implementation runtime: " << duration << " ms");
-
-  //     // Write execution time to CSV file
-  //     {
-  //         std::lock_guard<std::mutex> lock(non_tbb_data_mutex);
-
-  //         if (!non_tbb_header_written) {
-  //             non_tbb_data_file << "Threads,Runtime(ms)\n";
-  //             non_tbb_header_written = true;
-  //         }
-
-  //         // Since this is a single-threaded function, Threads = 1
-  //         non_tbb_data_file << "1," << duration << "\n";
-  //     }
-  // }
-  
-
-  // Global variables for thread-safe CSV writing
-  std::ofstream data_file("/home/shreyas/ros/src/YOLOv3-Darknet-Detection/data/runDarknet_runtime_vs_threads.csv");
-  std::mutex data_mutex;
-
-  void YoloClassification::runDarknet(const Mat& raw_img, std::vector<YoloObject>& darknet_bboxes) 
+  void YoloClassification::runDarknet(const Mat& raw_img, std::vector<YoloObject>& darknet_bboxes)
   {
       auto start = std::chrono::high_resolution_clock::now();
 
@@ -150,9 +79,8 @@ namespace yolo_classification
       image im = resize_image(temp_img, net_->w, net_->h);
       free_image(temp_img);
 
-      double image_scale_x = (double)raw_img.cols / (double)im.h;
-      double image_scale_y = (double)raw_img.rows / (double)im.w;
-      set_batch_network(net_, 1);
+      double image_scale_x = (double)raw_img.cols / (double)im.w;
+      double image_scale_y = (double)raw_img.rows / (double)im.h;
       network_predict(net_, im.data);
 
       int nboxes;
@@ -161,7 +89,10 @@ namespace yolo_classification
 
       std::atomic<int> thread_counter{0};
 
-      tbb::parallel_for(tbb::blocked_range<int>(0, nboxes), [&](const tbb::blocked_range<int>& range) {
+      // Each detection has its own element here, so the threads never write to the same place
+      std::vector<std::optional<YoloObject>> candidates(nboxes);
+
+      auto process_range = [&](const tbb::blocked_range<int>& range) {
           for (int i = range.begin(); i < range.end(); ++i) {
               int thread_index = tbb::this_task_arena::current_thread_index();
               if (thread_index >= 0) {
@@ -194,32 +125,42 @@ namespace yolo_classification
               candidate_bbox.y = top;
               candidate_bbox.w = right - left;
               candidate_bbox.h = bot - top;
-
-              darknet_bboxes.push_back(candidate_bbox);
+              candidates[i] = candidate_bbox;
           }
-      });
+      };
 
+      if (parallel_) {
+          tbb::parallel_for(tbb::blocked_range<int>(0, nboxes), process_range);
+      } else {
+          process_range(tbb::blocked_range<int>(0, nboxes));
+          thread_counter = 1;
+      }
       free_detections(dets, nboxes);
+
+      // The neural network finds most objects multiple times
+      for (const auto& candidate : candidates) {
+          if (!candidate) continue;
+
+          bool found_duplicate = false;
+          for (auto& bbox : darknet_bboxes) {
+              int dx = std::abs(bbox.x - candidate->x);
+              int dy = std::abs(bbox.y - candidate->y);
+              if ((dx < cfg_.duplicate_thres) && (dy < cfg_.duplicate_thres)) {
+                  found_duplicate = true;
+                  break;
+              }
+          }
+
+          if (!found_duplicate) {
+              darknet_bboxes.push_back(*candidate);
+          }
+      }
 
       auto end = std::chrono::high_resolution_clock::now();
       auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-      ROS_INFO_STREAM("Parallel Implementation runtime: " << duration << " ms");
-      ROS_INFO_STREAM("Number of threads used: " << thread_counter.load());
-
-      // Write runtime and thread count to the CSV file
-      {
-          std::lock_guard<std::mutex> lock(data_mutex);
-          data_file << thread_counter.load() << "," << duration << "\n";
-      }
-  }
-
-  // Ensure the file is closed properly at the end of the program
-  void closeCSVFile() {
-      data_file.close();
-  }
-
-  void YoloClassification::reconfig(DarknetConfig& config, uint32_t level) {
-    cfg_ = config;
+      RCLCPP_INFO_STREAM(get_logger(), (parallel_ ? "Parallel" : "Standard") << " Implementation runtime: " << duration << " ms");
+      RCLCPP_INFO_STREAM(get_logger(), "Number of threads used: " << thread_counter.load());
+      runtime_log_.write(thread_counter.load(), duration);
   }
 
 }

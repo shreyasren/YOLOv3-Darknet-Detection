@@ -1,17 +1,18 @@
 // ROS and node class header file
-#include <ros/ros.h>
+#include <rclcpp/rclcpp.hpp>
 #include "SyncedYoloData.hpp"
 
 int main(int argc, char** argv)
 {
-  // Initialize ROS and declare node handles
-  ros::init(argc, argv, "synced_yolo_data");
-  ros::NodeHandle n;
-  ros::NodeHandle pn("~");
-  
+  // Initialize ROS2
+  rclcpp::init(argc, argv);
+
   // Instantiate node class
-  yolo_classification::SyncedYoloData node(n, pn);
+  auto node = std::make_shared<yolo_classification::SyncedYoloData>("synced_yolo_data");
 
   // Spin and process callbacks
-  ros::spin();
+  rclcpp::spin(node);
+  rclcpp::shutdown();
+
+  return 0;
 }

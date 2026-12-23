@@ -1,74 +1,35 @@
 #include "SyncedYoloData.hpp"
 #include <opencv2/opencv.hpp>
-#include <cv_bridge/cv_bridge.h>
+#include <cv_bridge/cv_bridge.hpp>
 #include <tbb/parallel_for_each.h>
-#include <atomic>
 #include <tbb/task_arena.h>
-#include <thread>
-#include <fstream>
-#include <mutex>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 
 using namespace cv;
-
-// Global atomic counter to count active threads
-std::atomic<int> active_threads{0};
 
 namespace yolo_classification
 {
 
-  SyncedYoloData::SyncedYoloData(ros::NodeHandle& n, ros::NodeHandle& pn)
+  SyncedYoloData::SyncedYoloData(const std::string& node_name) : rclcpp::Node(node_name)
   {
-    sub_img_.reset(new message_filters::Subscriber<sensor_msgs::Image>(n, "image_rect", 5));
-    sub_objects_.reset(new message_filters::Subscriber<YoloObjectArray>(n, "yolo_objects", 5));
-    sync_yolo_data_.reset(new message_filters::Synchronizer<YoloSyncPolicy>(YoloSyncPolicy(10), *sub_img_, *sub_objects_));
-    sync_yolo_data_->registerCallback(boost::bind(&SyncedYoloData::recvSyncedData, this, _1, _2));
+    // Set to false to measure the runtime of the serial implementation
+    parallel_ = declare_parameter("parallel", true);
+    runtime_log_.open(declare_parameter("runtime_log_file", ""));
 
-    pub_output_image_ = n.advertise<sensor_msgs::Image>("yolo_image", 1);
+    // The queue has to be long enough to still have the image when the neural network is done with it
+    const int queue_size = declare_parameter("queue_size", 10);
+
+    pub_output_image_ = create_publisher<sensor_msgs::msg::Image>("yolo_image", 1);
+
+    sub_img_ = std::make_shared<message_filters::Subscriber<sensor_msgs::msg::Image> >(this, "image_rect", rclcpp::SensorDataQoS());
+    sub_objects_ = std::make_shared<message_filters::Subscriber<yolo_classification::msg::YoloObjectArray> >(this, "yolo_objects", rclcpp::QoS(5));
+    sync_yolo_data_ = std::make_shared<message_filters::Synchronizer<YoloSyncPolicy> >(YoloSyncPolicy(queue_size), *sub_img_, *sub_objects_);
+    sync_yolo_data_->registerCallback(std::bind(&SyncedYoloData::recvSyncedData, this, std::placeholders::_1, std::placeholders::_2));
   }
 
-    // std::ofstream synced_data_file("/home/shreyas/ros/src/YOLOv3-Darknet-Detection/data/recvSyncedData_runtime_vs_threads.csv");
-    // std::mutex synced_data_mutex;
-    // bool synced_header_written = false;
-
-    // void SyncedYoloData::recvSyncedData(const sensor_msgs::ImageConstPtr& img_msg, const YoloObjectArrayConstPtr& object_msg)
-    // {
-    //     auto start = std::chrono::high_resolution_clock::now();
-
-    //     // Log the thread ID (should be single-threaded)
-    //     ROS_INFO_STREAM("Thread ID: " << std::this_thread::get_id());
-
-    //     Mat raw_img = cv_bridge::toCvCopy(img_msg, sensor_msgs::image_encodings::BGR8)->image;
-
-    //     for (auto& bbox : object_msg->objects) {
-    //         cv::Point2d corner(bbox.x, bbox.y - 5);
-    //         rectangle(raw_img, cv::Rect(bbox.x, bbox.y, bbox.w, bbox.h), Scalar(0, 255, 0), 3);
-    //         putText(raw_img, bbox.label, corner, FONT_HERSHEY_DUPLEX, 0.75, Scalar(255, 255, 255));
-    //     }
-
-    //     sensor_msgs::ImagePtr output_img_msg = cv_bridge::CvImage(img_msg->header, "bgr8", raw_img).toImageMsg();
-    //     pub_output_image_.publish(output_img_msg);
-
-    //     auto end = std::chrono::high_resolution_clock::now();
-    //     auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-    //     ROS_INFO_STREAM("Bounding box time for serial implementation: " << duration << " ms");
-
-    //     // Write execution time to CSV file
-    //     {
-    //         std::lock_guard<std::mutex> lock(synced_data_mutex);
-
-    //         if (!synced_header_written) {
-    //             synced_data_file << "Threads,Runtime(ms)\n";
-    //             synced_header_written = true;
-    //         }
-    //         synced_data_file << "1," << duration << "\n"; // Single-threaded, so Threads = 1
-    //     }
-    // }
-
-  // Global variables for thread-safe CSV writing
-  std::ofstream data_file("/home/shreyas/ros/src/YOLOv3-Darknet-Detection/data/recvSyncedData_runtime_vs_threads.csv");
-  std::mutex data_mutex;
-
-  void SyncedYoloData::recvSyncedData(const sensor_msgs::ImageConstPtr& img_msg, const YoloObjectArrayConstPtr& object_msg) 
+  void SyncedYoloData::recvSyncedData(const sensor_msgs::msg::Image::ConstSharedPtr& img_msg, const yolo_classification::msg::YoloObjectArray::ConstSharedPtr& object_msg)
   {
       auto start = std::chrono::high_resolution_clock::now();
 
@@ -76,7 +37,7 @@ namespace yolo_classification
 
       std::atomic<int> thread_counter{0};
 
-      tbb::parallel_for_each(object_msg->objects.begin(), object_msg->objects.end(), [&](const auto& bbox) {
+      auto draw_object = [&](const yolo_classification::msg::YoloObject& bbox) {
           // Increment active thread counter
           int thread_index = tbb::this_task_arena::current_thread_index();
           if (thread_index >= 0) {
@@ -87,28 +48,24 @@ namespace yolo_classification
           cv::Point2d corner(bbox.x, bbox.y - 5);
           rectangle(raw_img, cv::Rect(bbox.x, bbox.y, bbox.w, bbox.h), Scalar(0, 255, 0), 3);
           putText(raw_img, bbox.label, corner, FONT_HERSHEY_DUPLEX, 0.75, Scalar(255, 255, 255));
-      });
+      };
+
+      if (parallel_) {
+          tbb::parallel_for_each(object_msg->objects.begin(), object_msg->objects.end(), draw_object);
+      } else {
+          std::for_each(object_msg->objects.begin(), object_msg->objects.end(), draw_object);
+          thread_counter = 1;
+      }
 
       // Publish the processed image
-      sensor_msgs::ImagePtr output_img_msg = cv_bridge::CvImage(img_msg->header, "bgr8", raw_img).toImageMsg();
-      pub_output_image_.publish(output_img_msg);
+      pub_output_image_->publish(*cv_bridge::CvImage(img_msg->header, "bgr8", raw_img).toImageMsg());
 
       auto end = std::chrono::high_resolution_clock::now();
       auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
 
-      ROS_INFO_STREAM("Bounding box time for parallel implementation: " << duration << " ms");
-      ROS_INFO_STREAM("Number of threads used: " << thread_counter.load());
-
-      // Write runtime and thread count to the CSV file
-      {
-          std::lock_guard<std::mutex> lock(data_mutex);
-          data_file << thread_counter.load() << "," << duration << "\n";
-      }
-  }
-
-  // Ensure the file is closed properly at the end of the program
-  void closeCSVFile() {
-      data_file.close();
+      RCLCPP_INFO_STREAM(get_logger(), "Bounding box time for " << (parallel_ ? "parallel" : "serial") << " implementation: " << duration << " ms");
+      RCLCPP_INFO_STREAM(get_logger(), "Number of threads used: " << thread_counter.load());
+      runtime_log_.write(thread_counter.load(), duration);
   }
 
 }

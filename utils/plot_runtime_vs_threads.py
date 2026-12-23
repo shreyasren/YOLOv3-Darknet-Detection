@@ -1,9 +1,9 @@
+#!/usr/bin/env python3
+"""Plots the files from the runtime_log_file parameter of both nodes."""
+import argparse
+
 import pandas as pd
 import matplotlib.pyplot as plt
-
-# Define file paths for CSV files
-synced_file = "/home/shreyas/ros/src/YOLOv3-Darknet-Detection/data/recvSyncedData_runtime_vs_threads.csv"
-yolo_file = "/home/shreyas/ros/src/YOLOv3-Darknet-Detection/data/runDarknet_runtime_vs_threads.csv"
 
 # Load data from CSV files
 def load_csv_data(file_path):
@@ -45,9 +45,14 @@ def combined_plot(data1, data2, label1, label2):
 
 # Main script
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('synced_file', help='CSV file of the synced_yolo_data node')
+    parser.add_argument('yolo_file', help='CSV file of the yolo_classification node')
+    args = parser.parse_args()
+
     # Load data from the CSV files
-    synced_data = load_csv_data(synced_file)
-    yolo_data = load_csv_data(yolo_file)
+    synced_data = load_csv_data(args.synced_file)
+    yolo_data = load_csv_data(args.yolo_file)
 
     # Plot individual graphs
     plot_graph(synced_data, "SyncedYoloData: Runtime vs Threads", "Number of Threads", "Duration (ms)")
