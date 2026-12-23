@@ -8,8 +8,10 @@ import matplotlib.pyplot as plt
 # Load data from CSV files
 def load_csv_data(file_path):
     try:
-        data = pd.read_csv(file_path)
-        return data
+        # Older files don't have a header, and start with the first measurement
+        with open(file_path) as file:
+            has_header = not file.readline()[:1].isdigit()
+        return pd.read_csv(file_path, header=0 if has_header else None)
     except FileNotFoundError:
         print(f"Error: File '{file_path}' not found.")
         return None
